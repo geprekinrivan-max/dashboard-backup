@@ -1,0 +1,1711 @@
+const SHEET_DATA = 'DATA_HARIAN';
+const SHEET_MASTER = 'MASTER_OUTLET';
+const SHEET_AKSES = 'AKSES_EMAIL';
+const BATAS_GAS_PERSEN = 1.03; // Batas maksimal aman 1,03% dari omset
+
+const ROLE_LEADER = 'LEADER';
+const ROLE_SPV = 'SPV';
+const ROLE_TM = 'TM';
+
+const SEGMENT_CHANNELS = [
+  { key: 'reguler', label: 'Reguler' },
+  { key: 'pesanan', label: 'Pesanan' },
+  { key: 'gofood', label: 'GoFood' },
+  { key: 'grabfood', label: 'GrabFood' },
+  { key: 'shopeefood', label: 'ShopeeFood' },
+  { key: 'qpon', label: 'Qpon' },
+  { key: 'tiktokshop', label: 'TikTok Shop' }
+];
+
+const MINGGU_RANGES = {
+  1: { label: 'Minggu 1 (Tgl 1–7)', startDay: 1, endDay: 7 },
+  2: { label: 'Minggu 2 (Tgl 8–14)', startDay: 8, endDay: 14 },
+  3: { label: 'Minggu 3 (Tgl 15–21)', startDay: 15, endDay: 21 },
+  4: { label: 'Minggu 4 (Tgl 22–28)', startDay: 22, endDay: 28 },
+  5: { label: 'Minggu 5 (Tgl 29–30/31)', startDay: 29, endDay: 31 }
+};
+
+/**
+ * Mengembalikan URL utama Web App yang berakhiran /exec
+ */
+function getAppBaseUrl() {
+  const rawUrl = ScriptApp.getService().getUrl() || '';
+  return rawUrl.split('?')[0].replace(/\/dev$/, '/exec');
+}
+
+function normalizeOutlet_(rawOutlet) {
+  let clean = String(rawOutlet || '').trim();
+  if (!clean) return '';
+  clean = clean.replace(/^g\.\s*/i, '').trim();
+  return clean ? 'G. ' + clean : '';
+}
+
+function normalizeDateKey_(rawVal, dispVal) {
+  if (rawVal instanceof Date && !isNaN(rawVal.getTime())) {
+    return Utilities.formatDate(rawVal, 'Asia/Jakarta', 'yyyy-MM-dd');
+  }
+  const disp = String(dispVal || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(disp)) {
+    return disp;
+  }
+  if (disp.indexOf('/') !== -1) {
+    const parts = disp.split('/');
+    if (parts.length === 3) {
+      const m = parts[0].padStart(2, '0');
+      const d = parts[1].padStart(2, '0');
+      const y = parts[2].length === 2 ? '20' + parts[2] : parts[2];
+      return `${y}-${m}-${d}`;
+    }
+  }
+  if (rawVal) {
+    const parsed = new Date(rawVal);
+    if (!isNaN(parsed.getTime())) {
+      return Utilities.formatDate(parsed, 'Asia/Jakarta', 'yyyy-MM-dd');
+    }
+  }
+  return disp.slice(0, 10);
+}
+
+function normalizeRole_(rawRole) {
+  const r = String(rawRole || 'LEADER').trim().toUpperCase();
+  if (r === 'TM' || r === 'TERRITORIAL' || r === 'TERRITORIAL MANAGER') return ROLE_TM;
+  if (r === 'SPV' || r === 'SUPERVISOR') return ROLE_SPV;
+  return ROLE_LEADER;
+}
+
+function parseListOutletAkses_(rawOutletCell) {
+  const txt = String(rawOutletCell || '').trim();
+  if (!txt) return [];
+  const up = txt.toUpperCase();
+  if (up === 'ALL' || up === 'SEMUA') return [];
+  const setOut = new Set();
+  txt.split(',').forEach(part => {
+    const norm = normalizeOutlet_(part);
+    if (norm) setOut.add(norm);
+  });
+  return Array.from(setOut);
+}
+
+/**
+ * Membaca sheet AKSES_EMAIL (mendukung kolom: Email, Role, Outlet, Keterangan)
+ * Mengembalikan map: { 'email@domain.com': { role: 'LEADER', outlets: ['G. Kutabumi'] } }
+ */
+function getMapAksesTerdaftar_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = ss.getSheetByName(SHEET_AKSES);
+  if (!sheet) {
+    sheet = ss.insertSheet(SHEET_AKSES);
+    sheet.appendRow(['Email Terdaftar', 'Role', 'Outlet', 'Keterangan']);
+    sheet.appendRow(['geprekinrivan@gmail.com', 'SPV', '', 'SPV Asep Rivan']);
+    sheet.getRange('A1:D1').setFontWeight('bold');
+  }
+
+  const mapAkses = {};
+  if (sheet.getLastRow() > 1) {
+    const lastCol = Math.max(sheet.getLastColumn(), 3);
+    const allRows = sheet.getRange(1, 1, sheet.getLastRow(), lastCol).getValues();
+    const headers = allRows[0].map(h => String(h || '').trim().toLowerCase());
+
+    let idxEmail = headers.findIndex(h => h.indexOf('email') !== -1);
+    let idxRole = headers.findIndex(h => h === 'role' || h.indexOf('role') !== -1);
+    let idxOutlet = headers.findIndex(h => h === 'outlet' || h.indexOf('outlet') !== -1);
+
+    if (idxEmail < 0) idxEmail = 0;
+    if (idxRole < 0) idxRole = 1;
+
+    for (let i = 1; i < allRows.length; i++) {
+      const r = allRows[i];
+      const em = String(r[idxEmail] || '').trim().toLowerCase();
+      if (!em) continue;
+
+      const roleNorm = normalizeRole_(r[idxRole]);
+      const rowOutlets = idxOutlet >= 0 ? parseListOutletAkses_(r[idxOutlet]) : [];
+
+      if (!mapAkses[em]) {
+        mapAkses[em] = { role: roleNorm, outlets: rowOutlets };
+      } else {
+        const merged = new Set(mapAkses[em].outlets.concat(rowOutlets));
+        mapAkses[em].outlets = Array.from(merged);
+      }
+    }
+  }
+  return mapAkses;
+}
+
+function assertOutletDiizinkanUntukUser_(sess, outletNormalized) {
+  if (!sess || sess.role !== ROLE_LEADER) return;
+  const allowed = Array.isArray(sess.outlets) ? sess.outlets : [];
+  if (allowed.length === 0) {
+    throw new Error('Akun Leader Anda belum di-set outlet-nya pada sheet AKSES_EMAIL (kolom Outlet). Hubungi SPV Anda.');
+  }
+  if (!allowed.includes(outletNormalized)) {
+    throw new Error('Akses ditolak! Akun Anda hanya diizinkan mengakses outlet: ' + allowed.join(', '));
+  }
+}
+
+function loginManualEmail(emailInput) {
+  const emailUser = String(emailInput || '').trim().toLowerCase();
+  if (!emailUser || emailUser.indexOf('@') === -1) {
+    return {
+      diizinkan: false,
+      email: '',
+      role: '',
+      allowedOutlets: [],
+      token: '',
+      pesan: 'Silakan masukkan alamat email yang terdaftar terlebih dahulu.'
+    };
+  }
+
+  const mapAkses = getMapAksesTerdaftar_();
+  const userObj = mapAkses[emailUser];
+  if (!userObj) {
+    return {
+      diizinkan: false,
+      email: emailUser,
+      role: '',
+      allowedOutlets: [],
+      token: '',
+      pesan: 'Maaf, email (' + emailUser + ') tidak terdaftar untuk mengakses aplikasi Jobdesk Daily Leader.'
+    };
+  }
+
+  const roleUser = userObj.role;
+  const allowedOutlets = userObj.outlets || [];
+  const token = Utilities.getUuid();
+  const cache = CacheService.getScriptCache();
+  cache.put('jdl_sess_' + token, JSON.stringify({
+    email: emailUser,
+    role: roleUser,
+    outlets: allowedOutlets
+  }), 21600);
+
+  return {
+    diizinkan: true,
+    email: emailUser,
+    role: roleUser,
+    allowedOutlets: allowedOutlets,
+    token: token,
+    baseUrl: getAppBaseUrl(),
+    pesan: 'Akses diizinkan (' + roleUser + ')'
+  };
+}
+
+function validasiSesiLogin_(token, emailUser, allowedRoles) {
+  const cleanToken = String(token || '').trim();
+  const cleanEmail = String(emailUser || '').trim().toLowerCase();
+  if (!cleanToken || !cleanEmail) {
+    throw new Error('Sesi login belum aktif. Silakan masukkan email dan klik MASUK APLIKASI.');
+  }
+
+  const cache = CacheService.getScriptCache();
+  const rawSess = cache.get('jdl_sess_' + cleanToken);
+  if (!rawSess) {
+    throw new Error('Sesi login tidak valid atau sudah berakhir. Silakan login ulang.');
+  }
+
+  let sessObj;
+  try {
+    sessObj = JSON.parse(rawSess);
+  } catch (e) {
+    throw new Error('Format sesi tidak valid. Silakan login ulang.');
+  }
+
+  const cachedEmail = String(sessObj.email || '').trim().toLowerCase();
+  if (!cachedEmail || cachedEmail !== cleanEmail) {
+    throw new Error('Sesi login tidak cocok dengan email aktif. Silakan login ulang.');
+  }
+
+  const mapAkses = getMapAksesTerdaftar_();
+  const currentAkses = mapAkses[cleanEmail];
+  if (!currentAkses) {
+    throw new Error('Maaf, email (' + cleanEmail + ') tidak terdaftar untuk mengakses aplikasi Jobdesk Daily Leader.');
+  }
+
+  const currentRole = currentAkses.role;
+  if (Array.isArray(allowedRoles) && allowedRoles.length > 0 && !allowedRoles.includes(currentRole)) {
+    throw new Error('Akses ditolak! Role ' + currentRole + ' tidak memiliki izin untuk fitur/halaman ini.');
+  }
+
+  return {
+    email: cleanEmail,
+    role: currentRole,
+    outlets: currentAkses.outlets || []
+  };
+}
+
+function logoutSesi(token) {
+  const cleanToken = String(token || '').trim();
+  if (cleanToken) {
+    CacheService.getScriptCache().remove('jdl_sess_' + cleanToken);
+  }
+  return true;
+}
+
+function doGet(e) {
+  let rawPage = '';
+  if (e && e.parameter) {
+    rawPage = e.parameter.page || e.parameter[''] || '';
+  }
+  if (!rawPage && e && e.queryString) {
+    rawPage = String(e.queryString).replace(/^=/, '');
+  }
+
+  const page = String(rawPage || 'input').trim().toLowerCase();
+
+  let fileName = 'InputForm';
+  let pageTitle = 'Input Closing & Segmentasi Mingguan - Jobdesk Daily Leader';
+
+  if (page === 'spv' || page === 'rekapspv') {
+    fileName = 'RekapSpv';
+    pageTitle = 'Rekap SPV (Harian & Mingguan/Bulanan) - Jobdesk Daily Leader';
+  } else if (page === 'tm' || page === 'territorial' || page === 'rekaptm') {
+    fileName = 'RekapTm';
+    pageTitle = 'Rekap Territorial Manager (Harian & Mingguan/Bulanan) - Jobdesk Daily Leader';
+  }
+
+  const execUrl = getAppBaseUrl();
+  const tpl = HtmlService.createTemplateFromFile(fileName);
+  tpl.forceLoggedOut = true;
+  tpl.execUrl = execUrl;
+  tpl.baseUrl = execUrl;
+  tpl.urlInput = execUrl;
+  tpl.urlSpv = execUrl + '?page=RekapSpv';
+  tpl.urlTm = execUrl + '?page=RekapTm';
+
+  return tpl.evaluate()
+    .setTitle(pageTitle)
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL)
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1');
+}
+
+function getMasterData(emailUser, sessionToken) {
+  const sess = validasiSesiLogin_(sessionToken, emailUser, [ROLE_LEADER, ROLE_SPV, ROLE_TM]);
+
+  const cache = CacheService.getScriptCache();
+  const cached = cache.get('jdl_master_outlet_v1');
+  let hasil = [];
+
+  if (cached) {
+    hasil = JSON.parse(cached);
+  } else {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = ss.getSheetByName(SHEET_MASTER);
+
+    if (sheet && sheet.getLastRow() > 1) {
+      const rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, 3).getValues();
+      rows.forEach(r => {
+        const outlet = normalizeOutlet_(r[0]);
+        const target = Number(r[1]) || 0;
+        const spv = String(r[2] || 'Asep Rivan').trim();
+        if (outlet) {
+          hasil.push({ outlet: outlet, target: target, spv: spv });
+        }
+      });
+    }
+
+    if (hasil.length === 0) {
+      const defaultOutlets = [
+        'G. Bambu Apus', 'G. Benda Baru', 'G. H. Abdul Gani', 'G. H. Rean', 'G. Hutama Karya',
+        'G. Lele Raya', 'G. Legoso Raya', 'G. Kemiri Raya', 'G. Kedaung', 'G. Pinang Raya', 'G. Pondok Cabe'
+      ];
+      defaultOutlets.forEach(o => {
+        hasil.push({ outlet: o, target: 100000000, spv: 'Asep Rivan' });
+      });
+    }
+
+    cache.put('jdl_master_outlet_v1', JSON.stringify(hasil), 600);
+  }
+
+  if (sess.role === ROLE_LEADER) {
+    const allowed = Array.isArray(sess.outlets) ? sess.outlets : [];
+    if (allowed.length === 0) return [];
+    const filtered = hasil.filter(item => allowed.includes(item.outlet));
+    if (filtered.length === 0) {
+      return allowed.map(o => ({ outlet: o, target: 0, spv: 'Asep Rivan' }));
+    }
+    return filtered;
+  }
+
+  return hasil;
+}
+
+/**
+ * Mengambil Rekap Closing Harian + KPI (Total Omset, Achieve to Target, Total CU, % Usage Gas)
+ * khusus untuk outlet yang di-set pada akun Leader
+ */
+function getRekapOutletLeader(emailUser, sessionToken, bulanFilter, outletFilter) {
+  const sess = validasiSesiLogin_(sessionToken, emailUser, [ROLE_LEADER, ROLE_SPV, ROLE_TM]);
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let allowedOutlets = Array.isArray(sess.outlets) ? sess.outlets.slice() : [];
+
+  if (allowedOutlets.length === 0 && (sess.role === ROLE_SPV || sess.role === ROLE_TM)) {
+    allowedOutlets = getMasterData(emailUser, sessionToken).map(m => m.outlet);
+  }
+
+  if (allowedOutlets.length === 0) {
+    return {
+      allowedOutlets: [],
+      daily: [],
+      summary: {
+        totalSales: 0,
+        targetBulanan: 0,
+        achTarget: 0,
+        totalCu: 0,
+        totalGas: 0,
+        persenGas: 0,
+        jumlahHari: 0
+      }
+    };
+  }
+
+  const outletDipilihNorm = outletFilter ? normalizeOutlet_(outletFilter) : '';
+  const targetOutlets = (outletDipilihNorm && allowedOutlets.includes(outletDipilihNorm))
+    ? [outletDipilihNorm]
+    : allowedOutlets;
+
+  const masterList = getMasterData(emailUser, sessionToken);
+  let targetBulanan = 0;
+  masterList.forEach(m => {
+    if (targetOutlets.includes(m.outlet)) {
+      targetBulanan += Number(m.target) || 0;
+    }
+  });
+
+  const bulanClean = String(bulanFilter || '').trim();
+  const sheet = ss.getSheetByName(SHEET_DATA);
+  const dailyRows = [];
+  let totalSales = 0;
+  let totalCu = 0;
+  let totalGas = 0;
+
+  if (sheet && sheet.getLastRow() > 1) {
+    const lastRow = sheet.getLastRow();
+    const lastCol = Math.max(sheet.getLastColumn(), 16);
+    const rawValues = sheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
+    const dispValues = sheet.getRange(2, 1, lastRow - 1, Math.min(lastCol, 15)).getDisplayValues();
+
+    for (let i = 0; i < rawValues.length; i++) {
+      const r = rawValues[i];
+      const d = dispValues[i];
+
+      const rowOutlet = normalizeOutlet_(d[3] || r[3]);
+      if (!targetOutlets.includes(rowOutlet)) continue;
+
+      const tglRow = normalizeDateKey_(r[1], d[1]);
+      if (bulanClean && !tglRow.startsWith(bulanClean)) continue;
+
+      const valSales = Number(r[4]) || 0;
+      const valCu = Number(r[5]) || 0;
+      const valGas = Number(r[14]) || 0;
+
+      if (valSales <= 0 && valCu <= 0) continue;
+
+      const s2Info = parseStatusS2(r[11], d[11]);
+
+      totalSales += valSales;
+      totalCu += valCu;
+      totalGas += valGas;
+
+      dailyRows.push({
+        tanggal: tglRow,
+        spv: String(d[2] || r[2] || '-').trim(),
+        outlet: rowOutlet,
+        sales: valSales,
+        cu: valCu,
+        s2: s2Info.status,
+        gas: valGas,
+        penginput: String(r[15] || '-').trim()
+      });
+    }
+  }
+
+  dailyRows.sort((a, b) => b.tanggal.localeCompare(a.tanggal));
+
+  const achTarget = targetBulanan > 0 ? (totalSales / targetBulanan) * 100 : 0;
+  const persenGas = totalSales > 0 ? (totalGas / totalSales) * 100 : 0;
+
+  return {
+    allowedOutlets: allowedOutlets,
+    daily: dailyRows,
+    summary: {
+      totalSales: totalSales,
+      targetBulanan: targetBulanan,
+      achTarget: achTarget,
+      totalCu: totalCu,
+      totalGas: totalGas,
+      persenGas: persenGas,
+      jumlahHari: dailyRows.length
+    }
+  };
+}
+
+function parseStatusS2(rawVal, dispVal) {
+  const txt = String(dispVal || rawVal || '').trim();
+  const up = txt.toUpperCase();
+  if (rawVal === true || up === 'TRUE' || up === 'SUDAH SETOR MALAM INI') {
+    return { status: 'Sudah Setor Malam Ini', isDone: true, isPending: false };
+  }
+  if (up === 'SUDAH SETOR (H+1)' || up === 'SUDAH SETOR H+1') {
+    return { status: 'Sudah Setor (H+1)', isDone: true, isPending: false };
+  }
+  if (up.indexOf('PENDING') !== -1 || up.indexOf('BRANKAS') !== -1 || up.indexOf('H+1') !== -1) {
+    return { status: 'Pending H+1 (Brankas)', isDone: false, isPending: true };
+  }
+  return { status: 'Belum Disetor', isDone: false, isPending: false };
+}
+
+function emptySegMap() {
+  const map = {};
+  SEGMENT_CHANNELS.forEach(ch => {
+    map[ch.key] = { sales: 0, cu: 0 };
+  });
+  return map;
+}
+
+function parseSegFromRow(rowValues) {
+  const seg = emptySegMap();
+  let offset = 16;
+  SEGMENT_CHANNELS.forEach(ch => {
+    seg[ch.key].sales = Number(rowValues[offset]) || 0;
+    seg[ch.key].cu = Number(rowValues[offset + 1]) || 0;
+    offset += 2;
+  });
+  return seg;
+}
+
+function ensureDataHeaders(sheet) {
+  const headers = [
+    'Timestamp', 'Tanggal', 'SPV', 'Outlet', 'Actual Sales', 'Jumlah CU',
+    'Thawing', 'Tab/Hp', 'Uang Modal', 'Jam Transaksi',
+    'Setoran S1', 'Setoran S2', 'Uang Plus', 'Waste Nasi', 'Pembelian Gas', 'Email Penginput'
+  ];
+  SEGMENT_CHANNELS.forEach(ch => {
+    headers.push(ch.label + ' Sales', ch.label + ' CU');
+  });
+
+  if (sheet.getLastRow() === 0) {
+    sheet.appendRow(headers);
+  } else if (sheet.getLastColumn() < headers.length) {
+    const startCol = Math.max(sheet.getLastColumn() + 1, 16);
+    const missingHeaders = headers.slice(startCol - 1);
+    if (missingHeaders.length > 0) {
+      sheet.getRange(1, startCol, 1, missingHeaders.length).setValues([missingHeaders]);
+    }
+  }
+}
+
+/**
+ * Mengecek status submit sales & segmentasi untuk kombinasi Tanggal + Outlet
+ */
+function cekStatusSubmitSales(tanggalStr, outlet, emailUser, sessionToken) {
+  const sess = validasiSesiLogin_(sessionToken, emailUser, [ROLE_LEADER, ROLE_SPV, ROLE_TM]);
+
+  const tglClean = String(tanggalStr || '').trim();
+  const outletClean = normalizeOutlet_(outlet);
+  if (!tglClean || !outletClean) {
+    return { sudahSubmit: false, sales: 0, cu: 0, sudahSegmentasi: false, segSales: 0 };
+  }
+  assertOutletDiizinkanUntukUser_(sess, outletClean);
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(SHEET_DATA);
+  if (!sheet || sheet.getLastRow() <= 1) {
+    return { sudahSubmit: false, sales: 0, cu: 0, sudahSegmentasi: false, segSales: 0 };
+  }
+
+  const lastRow = sheet.getLastRow();
+  const lastCol = Math.max(sheet.getLastColumn(), 16);
+  const rawValues = sheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
+  const dispValues = sheet.getRange(2, 1, lastRow - 1, 4).getDisplayValues();
+
+  for (let i = 0; i < rawValues.length; i++) {
+    const r = rawValues[i];
+    const tglRow = normalizeDateKey_(r[1], dispValues[i][1]);
+    const rowOutlet = normalizeOutlet_(dispValues[i][3] || r[3]);
+
+    if (tglRow === tglClean && rowOutlet === outletClean) {
+      const valSales = Number(r[4]) || 0;
+      const valCu = Number(r[5]) || 0;
+      let totalSegSales = 0;
+      for (let c = 16; c < lastCol; c += 2) {
+        totalSegSales += Number(r[c]) || 0;
+      }
+      return {
+        sudahSubmit: valSales > 0,
+        sales: valSales,
+        cu: valCu,
+        sudahSegmentasi: totalSegSales > 0,
+        segSales: totalSegSales
+      };
+    }
+  }
+
+  return { sudahSubmit: false, sales: 0, cu: 0, sudahSegmentasi: false, segSales: 0 };
+}
+
+/**
+ * Mengecek status tanggal terpilih secara lengkap:
+ * - Deteksi double input (sudahClosing)
+ * - Deteksi tanggal bolong / loncat tanggal sebelum tanggal terpilih (tanggalBolong)
+ * - Deteksi input tanggal mundur/susulan ketika tanggal lebih baru sudah terisi (tanggalLebihBaru)
+ */
+function cekStatusInputHarian(tanggalStr, outlet, emailUser, sessionToken) {
+  const sess = validasiSesiLogin_(sessionToken, emailUser, [ROLE_LEADER, ROLE_SPV, ROLE_TM]);
+
+  const tglClean = String(tanggalStr || '').trim();
+  const outletClean = normalizeOutlet_(outlet);
+  if (!tglClean || !outletClean) {
+    return {
+      ok: true,
+      role: sess.role,
+      sudahClosing: false,
+      infoExisting: null,
+      tanggalBolong: [],
+      tanggalLebihBaru: []
+    };
+  }
+  assertOutletDiizinkanUntukUser_(sess, outletClean);
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(SHEET_DATA);
+  if (!sheet || sheet.getLastRow() <= 1) {
+    return {
+      ok: true,
+      role: sess.role,
+      sudahClosing: false,
+      infoExisting: null,
+      tanggalBolong: [],
+      tanggalLebihBaru: []
+    };
+  }
+
+  const lastRow = sheet.getLastRow();
+  const lastCol = Math.max(sheet.getLastColumn(), 16);
+  const rawValues = sheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
+  const dispValues = sheet.getRange(2, 1, lastRow - 1, 4).getDisplayValues();
+
+  const bulanPrefix = tglClean.slice(0, 7);
+  const mapTanggalOutlet = {};
+  let infoExisting = null;
+
+  for (let i = 0; i < rawValues.length; i++) {
+    const r = rawValues[i];
+    const tglRow = normalizeDateKey_(r[1], dispValues[i][1]);
+    const rowOutlet = normalizeOutlet_(dispValues[i][3] || r[3]);
+    if (rowOutlet !== outletClean) continue;
+
+    const valSales = Number(r[4]) || 0;
+    const valCu = Number(r[5]) || 0;
+    const penginput = String(r[15] || '-').trim();
+
+    if (valSales > 0) {
+      mapTanggalOutlet[tglRow] = {
+        tanggal: tglRow,
+        sales: valSales,
+        cu: valCu,
+        penginput: penginput
+      };
+    }
+
+    if (tglRow === tglClean && valSales > 0) {
+      infoExisting = {
+        tanggal: tglRow,
+        sales: valSales,
+        cu: valCu,
+        penginput: penginput
+      };
+    }
+  }
+
+  const tanggalBolong = [];
+  const tanggalTerisiBulanIni = Object.keys(mapTanggalOutlet)
+    .filter(t => t.startsWith(bulanPrefix))
+    .sort();
+
+  if (tanggalTerisiBulanIni.length > 0) {
+    const tglPertama = tanggalTerisiBulanIni[0];
+    const startDay = parseInt(tglPertama.split('-')[2], 10);
+    const chosenDay = parseInt(tglClean.split('-')[2], 10);
+
+    for (let d = startDay; d < chosenDay; d++) {
+      const cekTgl = `${bulanPrefix}-${String(d).padStart(2, '0')}`;
+      if (!mapTanggalOutlet[cekTgl]) {
+        tanggalBolong.push(cekTgl);
+      }
+    }
+  }
+
+  const tanggalLebihBaru = Object.keys(mapTanggalOutlet)
+    .filter(t => t > tglClean)
+    .sort();
+
+  return {
+    ok: true,
+    role: sess.role,
+    sudahClosing: Boolean(infoExisting),
+    infoExisting: infoExisting,
+    tanggalBolong: tanggalBolong,
+    tanggalLebihBaru: tanggalLebihBaru
+  };
+}
+
+function simpanLaporan(form, emailUser, sessionToken) {
+  const sess = validasiSesiLogin_(sessionToken, emailUser, [ROLE_LEADER, ROLE_SPV, ROLE_TM]);
+  const activeEmail = sess.email;
+  const activeRole = sess.role;
+
+  const tanggalStr = String(form.tanggal || '').trim();
+  const spv = String(form.spv || '').trim();
+  const outlet = normalizeOutlet_(form.outlet);
+  const tabHp = String(form.tabHp || '').trim();
+  const uangModal = String(form.uangModal || '').trim();
+  const jamTransaksi = String(form.jamTransaksi || '').trim();
+  const s2Status = String(form.s2 || '').trim();
+  const allowOverwrite = Boolean(form.allowOverwrite);
+
+  if (!tanggalStr || !spv || !outlet || !tabHp || !uangModal || !jamTransaksi || !s2Status) {
+    throw new Error('Data tidak lengkap! Pastikan Tanggal, SPV, Outlet, Posisi Tab/HP, Uang Modal, Jam Transaksi, dan Status Setoran S2 terisi.');
+  }
+
+  assertOutletDiizinkanUntukUser_(sess, outlet);
+
+  if (form.sales === '' || form.sales === null || Number(form.sales) <= 0) {
+    throw new Error('Actual Sales wajib diisi dan harus lebih dari Rp0!');
+  }
+  if (form.cu === '' || form.cu === null || Number(form.cu) <= 0) {
+    throw new Error('Jumlah CU wajib diisi dan harus lebih dari 0!');
+  }
+  if (form.uangPlus === '' || form.uangPlus === null || Number(form.uangPlus) < 0) {
+    throw new Error('Uang Plus wajib diisi (ketik 0 jika tidak ada)!');
+  }
+  if (form.wasteNasi === '' || form.wasteNasi === null || Number(form.wasteNasi) < 0) {
+    throw new Error('Waste Nasi wajib diisi (ketik 0 jika tidak ada)!');
+  }
+  if (form.gas === '' || form.gas === null || Number(form.gas) < 0) {
+    throw new Error('Pembelian Gas wajib diisi (ketik 0 jika tidak ada pembelian)!');
+  }
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    let sheet = ss.getSheetByName(SHEET_DATA);
+    if (!sheet) {
+      sheet = ss.insertSheet(SHEET_DATA);
+    }
+    ensureDataHeaders(sheet);
+
+    const data = sheet.getDataRange().getValues();
+    const disp = sheet.getDataRange().getDisplayValues();
+    let rowIndex = -1;
+    let existingSales = 0;
+    let existingCu = 0;
+    let existingPenginput = '-';
+    let existingSegCells = null;
+
+    for (let i = 1; i < data.length; i++) {
+      const tglRow = normalizeDateKey_(data[i][1], disp[i][1]);
+      if (tglRow === tanggalStr && normalizeOutlet_(disp[i][3] || data[i][3]) === outlet) {
+        rowIndex = i + 1;
+        existingSales = Number(data[i][4]) || 0;
+        existingCu = Number(data[i][5]) || 0;
+        existingPenginput = String(data[i][15] || '-').trim();
+        existingSegCells = SEGMENT_CHANNELS.reduce((acc, _, idx) => {
+          acc.push(Number(data[i][16 + idx * 2]) || 0, Number(data[i][17 + idx * 2]) || 0);
+          return acc;
+        }, []);
+        break;
+      }
+    }
+
+    if (rowIndex > 0 && existingSales > 0) {
+      const bolehTimpa = (activeRole === ROLE_SPV || activeRole === ROLE_TM) && allowOverwrite;
+      if (!bolehTimpa) {
+        throw new Error(
+          `DOUBLE INPUT DICEGAH! Laporan closing ${outlet} tanggal ${tanggalStr} sudah terisi ` +
+          `(Sales: Rp${existingSales.toLocaleString('id-ID')}, CU: ${existingCu}, oleh: ${existingPenginput}). ` +
+          `Jika salah input tanggal, hubungi SPV untuk koreksi.`
+        );
+      }
+    }
+
+    const segCells = existingSegCells || SEGMENT_CHANNELS.reduce((acc) => {
+      acc.push(0, 0);
+      return acc;
+    }, []);
+
+    const barisBaru = [
+      new Date(),
+      tanggalStr,
+      spv,
+      outlet,
+      Number(form.sales),
+      Number(form.cu),
+      Boolean(form.thawing),
+      tabHp,
+      uangModal,
+      jamTransaksi,
+      Boolean(form.s1),
+      s2Status,
+      Number(form.uangPlus),
+      Number(form.wasteNasi),
+      Number(form.gas),
+      activeEmail
+    ].concat(segCells);
+
+    if (rowIndex > 0) {
+      sheet.getRange(rowIndex, 1, 1, barisBaru.length).setValues([barisBaru]);
+      SpreadsheetApp.flush();
+      return existingSales > 0
+        ? 'Data closing ' + outlet + ' tanggal ' + tanggalStr + ' berhasil direvisi oleh ' + activeRole + '!'
+        : 'Laporan closing ' + outlet + ' (' + spv + ') tanggal ' + tanggalStr + ' berhasil disimpan!';
+    } else {
+      sheet.appendRow(barisBaru);
+      SpreadsheetApp.flush();
+      return 'Laporan closing ' + outlet + ' (' + spv + ') tanggal ' + tanggalStr + ' berhasil disimpan!';
+    }
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function simpanSegmentasiMingguan(payload, emailUser, sessionToken) {
+  const sess = validasiSesiLogin_(sessionToken, emailUser, [ROLE_LEADER, ROLE_SPV, ROLE_TM]);
+  const activeEmail = sess.email;
+  const activeRole = sess.role;
+
+  const bulanTahun = String(payload.bulanTahun || '').trim();
+  const mingguId = parseInt(payload.mingguId, 10);
+  const spv = String(payload.spv || '').trim();
+  const outlet = normalizeOutlet_(payload.outlet);
+  const allowOverwrite = Boolean(payload.allowOverwrite);
+
+  if (!bulanTahun || !MINGGU_RANGES[mingguId] || !spv || !outlet) {
+    throw new Error('Pastikan Bulan, Periode Mingguan, SPV, dan Outlet sudah dipilih.');
+  }
+
+  assertOutletDiizinkanUntukUser_(sess, outlet);
+
+  const [yStr, mStr] = bulanTahun.split('-');
+  const tahun = parseInt(yStr, 10);
+  const bulan = parseInt(mStr, 10);
+  const maxHariBulan = new Date(tahun, bulan, 0).getDate();
+  const rangeDef = MINGGU_RANGES[mingguId];
+  const tanggalTargetHari = Math.min(rangeDef.endDay, maxHariBulan);
+  if (tanggalTargetHari < rangeDef.startDay) {
+    throw new Error('Periode minggu tersebut tidak tersedia pada bulan ' + bulanTahun);
+  }
+
+  const tanggalStr = `${bulanTahun}-${String(tanggalTargetHari).padStart(2, '0')}`;
+  const segInput = payload.segments || {};
+  let totalSegSales = 0;
+  let totalSegCu = 0;
+  const segCells = [];
+
+  SEGMENT_CHANNELS.forEach(ch => {
+    const item = segInput[ch.key] || {};
+    if (item.sales === '' || item.sales === null || item.sales === undefined || item.cu === '' || item.cu === null || item.cu === undefined) {
+      throw new Error('Field Sales dan CU untuk channel ' + ch.label + ' wajib diisi (ketik 0 jika nihil).');
+    }
+    const sVal = Number(item.sales);
+    const cVal = Number(item.cu);
+    if (isNaN(sVal) || sVal < 0 || isNaN(cVal) || cVal < 0) {
+      throw new Error('Nilai Sales dan CU channel ' + ch.label + ' tidak boleh negatif.');
+    }
+    totalSegSales += sVal;
+    totalSegCu += cVal;
+    segCells.push(sVal, cVal);
+  });
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    let sheet = ss.getSheetByName(SHEET_DATA);
+    if (!sheet) {
+      sheet = ss.insertSheet(SHEET_DATA);
+    }
+    ensureDataHeaders(sheet);
+
+    const data = sheet.getDataRange().getValues();
+    const disp = sheet.getDataRange().getDisplayValues();
+    let rowIndex = -1;
+    let existingSegTotal = 0;
+
+    for (let i = 1; i < data.length; i++) {
+      const tglRow = normalizeDateKey_(data[i][1], disp[i][1]);
+      if (tglRow === tanggalStr && normalizeOutlet_(disp[i][3] || data[i][3]) === outlet) {
+        rowIndex = i + 1;
+        for (let c = 16; c < data[i].length; c += 2) {
+          existingSegTotal += Number(data[i][c]) || 0;
+        }
+        break;
+      }
+    }
+
+    if (rowIndex > 0 && existingSegTotal > 0) {
+      const bolehTimpa = (activeRole === ROLE_SPV || activeRole === ROLE_TM) && allowOverwrite;
+      if (!bolehTimpa) {
+        throw new Error(
+          `DOUBLE INPUT DICEGAH! Segmentasi ${rangeDef.label} untuk ${outlet} sudah terisi ` +
+          `(Total Rp${existingSegTotal.toLocaleString('id-ID')}). Hubungi SPV jika perlu revisi.`
+        );
+      }
+    }
+
+    if (rowIndex > 0) {
+      sheet.getRange(rowIndex, 17, 1, segCells.length).setValues([segCells]);
+      sheet.getRange(rowIndex, 16).setValue(activeEmail);
+      SpreadsheetApp.flush();
+      return `Segmentasi ${rangeDef.label} untuk ${outlet} (ref. ${tanggalStr}) berhasil diperbarui! Total: Rp${Math.round(totalSegSales).toLocaleString('id-ID')} | ${Math.round(totalSegCu).toLocaleString('id-ID')} CU.`;
+    } else {
+      const barisBaru = [
+        new Date(),
+        tanggalStr,
+        spv,
+        outlet,
+        0,
+        0,
+        false,
+        '-',
+        '-',
+        '-',
+        false,
+        'Belum Disetor',
+        0,
+        0,
+        0,
+        activeEmail
+      ].concat(segCells);
+      sheet.appendRow(barisBaru);
+      SpreadsheetApp.flush();
+      return `Segmentasi ${rangeDef.label} untuk ${outlet} (ref. ${tanggalStr}) berhasil disimpan! Total: Rp${Math.round(totalSegSales).toLocaleString('id-ID')} | ${Math.round(totalSegCu).toLocaleString('id-ID')} CU.`;
+    }
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * Fitur khusus SPV / TM untuk membersihkan baris closing harian yang salah tanggal
+ */
+function hapusSalahTanggalClosing(tanggalStr, outlet, emailUser, sessionToken) {
+  validasiSesiLogin_(sessionToken, emailUser, [ROLE_SPV, ROLE_TM]);
+
+  const tglClean = String(tanggalStr || '').trim();
+  const outletClean = normalizeOutlet_(outlet);
+  if (!tglClean || !outletClean) {
+    throw new Error('Tanggal atau outlet tidak valid.');
+  }
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = ss.getSheetByName(SHEET_DATA);
+    if (!sheet || sheet.getLastRow() <= 1) {
+      throw new Error('Sheet DATA_HARIAN kosong.');
+    }
+
+    const data = sheet.getDataRange().getValues();
+    const disp = sheet.getDataRange().getDisplayValues();
+    for (let i = data.length - 1; i >= 1; i--) {
+      const tglRow = normalizeDateKey_(data[i][1], disp[i][1]);
+      if (tglRow === tglClean && normalizeOutlet_(disp[i][3] || data[i][3]) === outletClean) {
+        let hasSeg = false;
+        for (let c = 16; c < data[i].length; c++) {
+          if ((Number(data[i][c]) || 0) > 0) {
+            hasSeg = true;
+            break;
+          }
+        }
+        if (hasSeg) {
+          sheet.getRange(i + 1, 5, 1, 11).setValues([[0, 0, false, '-', '-', '-', false, 'Belum Disetor', 0, 0, 0]]);
+        } else {
+          sheet.deleteRow(i + 1);
+        }
+        SpreadsheetApp.flush();
+        return `Data salah input ${outletClean} pada tanggal ${tglClean} berhasil dibersihkan.`;
+      }
+    }
+
+    throw new Error(`Data ${outletClean} tanggal ${tglClean} tidak ditemukan.`);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * Mengambil detail closing 1 tanggal + 1 outlet untuk dimuat ke modal revisi SPV/TM
+ */
+function getDetailClosingUntukRevisi(tanggalStr, outlet, emailUser, sessionToken) {
+  validasiSesiLogin_(sessionToken, emailUser, [ROLE_SPV, ROLE_TM]);
+
+  const tglClean = String(tanggalStr || '').trim();
+  const outletClean = normalizeOutlet_(outlet);
+  if (!tglClean || !outletClean) {
+    throw new Error('Tanggal atau nama outlet tidak valid.');
+  }
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(SHEET_DATA);
+  if (!sheet || sheet.getLastRow() <= 1) {
+    throw new Error('Data pada sheet DATA_HARIAN tidak ditemukan.');
+  }
+
+  const data = sheet.getDataRange().getValues();
+  const disp = sheet.getDataRange().getDisplayValues();
+
+  for (let i = 1; i < data.length; i++) {
+    const tglRow = normalizeDateKey_(data[i][1], disp[i][1]);
+    const rowOutlet = normalizeOutlet_(disp[i][3] || data[i][3]);
+    if (tglRow === tglClean && rowOutlet === outletClean) {
+      const s2Info = parseStatusS2(data[i][11], disp[i][11]);
+      return {
+        tanggal: tglRow,
+        spv: String(disp[i][2] || data[i][2] || '').trim(),
+        outlet: rowOutlet,
+        sales: Number(data[i][4]) || 0,
+        cu: Number(data[i][5]) || 0,
+        thawing: (data[i][6] === true || String(disp[i][6]).toUpperCase() === 'TRUE'),
+        tabHp: String(disp[i][7] || '').trim(),
+        uangModal: String(disp[i][8] || '').trim(),
+        jamTransaksi: String(disp[i][9] || '').trim(),
+        s1: (data[i][10] === true || String(disp[i][10]).toUpperCase() === 'TRUE'),
+        s2: s2Info.status,
+        uangPlus: Number(data[i][12]) || 0,
+        wasteNasi: Number(data[i][13]) || 0,
+        gas: Number(data[i][14]) || 0
+      };
+    }
+  }
+
+  throw new Error(`Data closing ${outletClean} tanggal ${tglClean} tidak ditemukan.`);
+}
+
+/**
+ * Handler langsung dari Modal Revisi SPV di RekapSpv.html
+ */
+function revisiDataClosingSpv(payload, emailUser, sessionToken) {
+  const sess = validasiSesiLogin_(sessionToken, emailUser, [ROLE_SPV, ROLE_TM]);
+
+  const tglClean = String(payload.keyTgl || payload.tanggal || '').trim();
+  const outletClean = normalizeOutlet_(payload.outlet);
+  const catatan = String(payload.catatanRevisi || '').trim();
+
+  if (!tglClean || !outletClean) {
+    throw new Error('Tanggal atau nama outlet tidak valid.');
+  }
+  if (!catatan) {
+    throw new Error('Alasan / catatan revisi SPV wajib diisi.');
+  }
+
+  const s1Bool = String(payload.s1 || '').toUpperCase() === 'SUDAH';
+  const s2Raw = String(payload.s2 || '').toUpperCase();
+  let s2Norm = 'Belum Disetor';
+  if (s2Raw === 'SUDAH' || s2Raw.indexOf('SUDAH SETOR MALAM') !== -1) {
+    s2Norm = 'Sudah Setor Malam Ini';
+  } else if (s2Raw.indexOf('SUDAH SETOR (H+1)') !== -1 || s2Raw.indexOf('SUDAH SETOR H+1') !== -1) {
+    s2Norm = 'Sudah Setor (H+1)';
+  } else if (s2Raw.indexOf('PENDING') !== -1 || s2Raw.indexOf('H+1') !== -1) {
+    s2Norm = 'Pending H+1 (Brankas)';
+  }
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = ss.getSheetByName(SHEET_DATA);
+    if (!sheet || sheet.getLastRow() <= 1) {
+      throw new Error('Sheet DATA_HARIAN tidak ditemukan atau kosong.');
+    }
+
+    const data = sheet.getDataRange().getValues();
+    const disp = sheet.getDataRange().getDisplayValues();
+    let rowIndex = -1;
+
+    for (let i = 1; i < data.length; i++) {
+      const tglRow = normalizeDateKey_(data[i][1], disp[i][1]);
+      const rowOutlet = normalizeOutlet_(disp[i][3] || data[i][3]);
+      if (tglRow === tglClean && rowOutlet === outletClean) {
+        rowIndex = i + 1;
+        break;
+      }
+    }
+
+    if (rowIndex < 0) {
+      throw new Error(`Data closing ${outletClean} tanggal ${tglClean} tidak ditemukan di sheet DATA_HARIAN.`);
+    }
+
+    sheet.getRange(rowIndex, 1).setValue(new Date());
+    sheet.getRange(rowIndex, 5, 1, 2).setValues([[
+      Number(payload.sales) || 0,
+      Number(payload.cu) || 0
+    ]]);
+    sheet.getRange(rowIndex, 11, 1, 6).setValues([[
+      s1Bool,
+      s2Norm,
+      Number(payload.uangPlus) || 0,
+      Number(payload.wasteNasi) || 0,
+      Number(payload.gas) || 0,
+      `${sess.email} [REVISI ${sess.role}: ${catatan}]`
+    ]]);
+
+    SpreadsheetApp.flush();
+    return `Revisi closing ${outletClean} tanggal ${tglClean} berhasil disimpan ke sheet!`;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * Menyimpan revisi closing harian oleh SPV / TM dalam satu lock tunggal
+ */
+function simpanRevisiClosing(formRevisi, emailUser, sessionToken) {
+  const sess = validasiSesiLogin_(sessionToken, emailUser, [ROLE_SPV, ROLE_TM]);
+  const activeEmail = sess.email;
+  const activeRole = sess.role;
+
+  const tanggalAsal = String(formRevisi.tanggalAsal || formRevisi.tanggal || '').trim();
+  const tanggalBaru = String(formRevisi.tanggal || '').trim();
+  const spv = String(formRevisi.spv || '').trim();
+  const outlet = normalizeOutlet_(formRevisi.outlet);
+  const tabHp = String(formRevisi.tabHp || '-').trim() || '-';
+  const uangModal = String(formRevisi.uangModal || '-').trim() || '-';
+  const jamTransaksi = String(formRevisi.jamTransaksi || '-').trim() || '-';
+  const s2Status = String(formRevisi.s2 || 'Belum Disetor').trim();
+
+  if (!tanggalBaru || !outlet) {
+    throw new Error('Tanggal baru dan nama outlet wajib diisi.');
+  }
+  if (Number(formRevisi.sales) <= 0 || Number(formRevisi.cu) <= 0) {
+    throw new Error('Actual Sales dan Jumlah CU harus lebih dari 0.');
+  }
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = ss.getSheetByName(SHEET_DATA);
+    if (!sheet || sheet.getLastRow() <= 1) {
+      throw new Error('Sheet DATA_HARIAN kosong.');
+    }
+    ensureDataHeaders(sheet);
+
+    const lastRow = sheet.getLastRow();
+    const lastCol = Math.max(sheet.getLastColumn(), 16);
+    const data = sheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
+    const disp = sheet.getRange(2, 1, lastRow - 1, 4).getDisplayValues();
+
+    let asalRowIdx = -1;
+    let baruRowIdx = -1;
+    let existingSegCells = null;
+
+    for (let i = 0; i < data.length; i++) {
+      const tglRow = normalizeDateKey_(data[i][1], disp[i][1]);
+      const outRow = normalizeOutlet_(disp[i][3] || data[i][3]);
+      if (outRow !== outlet) continue;
+
+      if (tglRow === tanggalAsal && asalRowIdx === -1) {
+        asalRowIdx = i + 2;
+        existingSegCells = SEGMENT_CHANNELS.reduce((acc, _, idx) => {
+          acc.push(Number(data[i][16 + idx * 2]) || 0, Number(data[i][17 + idx * 2]) || 0);
+          return acc;
+        }, []);
+      }
+      if (tglRow === tanggalBaru && baruRowIdx === -1) {
+        baruRowIdx = i + 2;
+      }
+    }
+
+    const segCells = existingSegCells || SEGMENT_CHANNELS.reduce((acc) => {
+      acc.push(0, 0);
+      return acc;
+    }, []);
+
+    const barisRevisi = [
+      new Date(),
+      tanggalBaru,
+      spv || 'Asep Rivan',
+      outlet,
+      Number(formRevisi.sales),
+      Number(formRevisi.cu),
+      Boolean(formRevisi.thawing),
+      tabHp,
+      uangModal,
+      jamTransaksi,
+      Boolean(formRevisi.s1),
+      s2Status,
+      Number(formRevisi.uangPlus) || 0,
+      Number(formRevisi.wasteNasi) || 0,
+      Number(formRevisi.gas) || 0,
+      activeEmail
+    ].concat(segCells);
+
+    if (tanggalAsal === tanggalBaru) {
+      if (asalRowIdx > 0) {
+        sheet.getRange(asalRowIdx, 1, 1, barisRevisi.length).setValues([barisRevisi]);
+      } else {
+        sheet.appendRow(barisRevisi);
+      }
+      SpreadsheetApp.flush();
+      return `Revisi closing ${outlet} tanggal ${tanggalBaru} berhasil disimpan oleh ${activeRole}!`;
+    }
+
+    if (baruRowIdx > 0) {
+      sheet.getRange(baruRowIdx, 1, 1, barisRevisi.length).setValues([barisRevisi]);
+    } else {
+      sheet.appendRow(barisRevisi);
+    }
+
+    if (asalRowIdx > 0) {
+      const freshData = sheet.getDataRange().getValues();
+      const freshDisp = sheet.getDataRange().getDisplayValues();
+      for (let r = freshData.length - 1; r >= 1; r--) {
+        const tKey = normalizeDateKey_(freshData[r][1], freshDisp[r][1]);
+        const oKey = normalizeOutlet_(freshDisp[r][3] || freshData[r][3]);
+        if (tKey === tanggalAsal && oKey === outlet && (r + 1) !== baruRowIdx) {
+          sheet.deleteRow(r + 1);
+          break;
+        }
+      }
+    }
+
+    SpreadsheetApp.flush();
+    return `Revisi & pindah tanggal ${outlet} dari ${tanggalAsal} ke ${tanggalBaru} berhasil disimpan!`;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * Konfirmasi Setoran S2 menjadi "Sudah Setor (H+1)" untuk semua baris yang cocok pada tanggal & outlet tersebut
+ */
+function konfirmasiSetoranS2(tanggalStr, outlet, emailUser, sessionToken) {
+  validasiSesiLogin_(sessionToken, emailUser, [ROLE_SPV, ROLE_TM]);
+
+  const tglClean = String(tanggalStr || '').trim();
+  const outletClean = normalizeOutlet_(outlet);
+
+  if (!tglClean || !outletClean) {
+    throw new Error('Tanggal atau nama outlet tidak valid.');
+  }
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = ss.getSheetByName(SHEET_DATA);
+    if (!sheet || sheet.getLastRow() <= 1) {
+      throw new Error('Data laporan tidak ditemukan.');
+    }
+
+    const lastRow = sheet.getLastRow();
+    const lastCol = Math.max(sheet.getLastColumn(), 16);
+    const headerRow = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+    const colS2Idx = headerRow.findIndex(h => String(h || '').trim().toLowerCase().indexOf('setoran s2') !== -1 || String(h || '').trim().toLowerCase() === 's2');
+    const targetColS2 = (colS2Idx >= 0) ? (colS2Idx + 1) : 12;
+
+    const rawValues = sheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
+    const dispValues = sheet.getRange(2, 1, lastRow - 1, lastCol).getDisplayValues();
+
+    let updatedCount = 0;
+
+    for (let i = 0; i < rawValues.length; i++) {
+      const tglRow = normalizeDateKey_(rawValues[i][1], dispValues[i][1]);
+      const rowOutlet = normalizeOutlet_(dispValues[i][3] || rawValues[i][3]);
+
+      if (tglRow === tglClean && rowOutlet === outletClean) {
+        sheet.getRange(i + 2, targetColS2).setValue('Sudah Setor (H+1)');
+        updatedCount++;
+      }
+    }
+
+    if (updatedCount > 0) {
+      SpreadsheetApp.flush();
+      return 'Setoran S2 untuk ' + outletClean + ' tanggal ' + tglClean + ' berhasil dikonfirmasi (' + updatedCount + ' baris diperbarui menjadi Sudah Setor H+1)!';
+    }
+
+    throw new Error('Data laporan untuk ' + outletClean + ' tanggal ' + tglClean + ' tidak ditemukan.');
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function getPeriodeMinggu(hariKe) {
+  if (hariKe <= 7) return 1;
+  if (hariKe <= 14) return 2;
+  if (hariKe <= 21) return 3;
+  if (hariKe <= 28) return 4;
+  return 5;
+}
+
+function addSegToTarget(targetSeg, sourceSeg) {
+  SEGMENT_CHANNELS.forEach(ch => {
+    targetSeg[ch.key].sales += Number((sourceSeg[ch.key] && sourceSeg[ch.key].sales) || 0);
+    targetSeg[ch.key].cu += Number((sourceSeg[ch.key] && sourceSeg[ch.key].cu) || 0);
+  });
+}
+
+function getRekapBulanan(spvFilter, outletFilter, bulanTahun, tanggalFilter, emailUser, sessionToken) {
+  validasiSesiLogin_(sessionToken, emailUser, [ROLE_SPV, ROLE_TM]);
+
+  const spvClean = String(spvFilter || 'ALL').trim();
+  const outletClean = outletFilter === 'ALL' ? 'ALL' : normalizeOutlet_(outletFilter);
+  const bulanClean = String(bulanTahun || '').trim();
+  const tglClean = String(tanggalFilter || 'ALL').trim();
+
+  if (!/^\d{4}-\d{2}$/.test(bulanClean)) {
+    throw new Error('Format bulan tidak valid. Gunakan format YYYY-MM.');
+  }
+
+  const [tahunStr, bulanStr] = bulanClean.split('-');
+  const tahun = parseInt(tahunStr, 10);
+  const bulan = parseInt(bulanStr, 10);
+  const jumlahHari = new Date(tahun, bulan, 0).getDate();
+  const hariIniStr = Utilities.formatDate(new Date(), 'Asia/Jakarta', 'yyyy-MM-dd');
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheetData = ss.getSheetByName(SHEET_DATA);
+  const masterList = getMasterData(emailUser, sessionToken);
+
+  const daftarOutletWajib = [];
+  const mapOutletWajib = {};
+  let targetBulanan = 0;
+
+  masterList.forEach(m => {
+    const cocokSpv = (spvClean === 'ALL' || m.spv === spvClean);
+    const cocokOutlet = (outletClean === 'ALL' || m.outlet === outletClean);
+    if (cocokSpv && cocokOutlet) {
+      daftarOutletWajib.push(m.outlet);
+      mapOutletWajib[m.outlet] = true;
+      targetBulanan += Number(m.target) || 0;
+    }
+  });
+
+  const defMinggu = [
+    { id: 1, nama: 'Minggu 1 (Tgl 1–7)', start: 1, end: 7 },
+    { id: 2, nama: 'Minggu 2 (Tgl 8–14)', start: 8, end: 14 },
+    { id: 3, nama: 'Minggu 3 (Tgl 15–21)', start: 15, end: 21 },
+    { id: 4, nama: 'Minggu 4 (Tgl 22–28)', start: 22, end: 28 },
+    { id: 5, nama: jumlahHari >= 29 ? `Minggu 5 (Tgl 29–${jumlahHari})` : 'Minggu 5 (-)', start: 29, end: jumlahHari }
+  ];
+
+  const rekapMingguMap = {};
+  defMinggu.forEach(w => {
+    const jmlHariPeriode = w.end >= w.start ? (w.end - w.start + 1) : 0;
+    rekapMingguMap[w.id] = {
+      id: w.id,
+      nama: w.nama,
+      jmlHariPeriode: jmlHariPeriode,
+      targetPeriode: jumlahHari > 0 ? (targetBulanan / jumlahHari) * jmlHariPeriode : 0,
+      sales: 0,
+      cu: 0,
+      thawingCount: 0,
+      s1Count: 0,
+      s2Count: 0,
+      s2PendingCount: 0,
+      uangPlus: 0,
+      wasteNasi: 0,
+      gas: 0,
+      totalLaporanMasuk: 0,
+      hariAktifSet: {},
+      segments: emptySegMap(),
+      perOutlet: {}
+    };
+  });
+
+  const isGabungan = (outletClean === 'ALL');
+  const mapHarian = {};
+  const mapPerOutletPadaTanggal = {};
+  const outletAggMap = {};
+  daftarOutletWajib.forEach(o => {
+    outletAggMap[o] = { outlet: o, sales: 0, cu: 0, hariInput: 0, segments: emptySegMap() };
+  });
+
+  if (sheetData && sheetData.getLastRow() > 1) {
+    const lastRow = sheetData.getLastRow();
+    const lastCol = Math.max(sheetData.getLastColumn(), 16);
+    const rawValues = sheetData.getRange(2, 1, lastRow - 1, lastCol).getValues();
+    const dispValues = sheetData.getRange(2, 1, lastRow - 1, lastCol).getDisplayValues();
+
+    for (let i = 0; i < rawValues.length; i++) {
+      const r = rawValues[i];
+      const d = dispValues[i];
+
+      const tglRow = normalizeDateKey_(r[1], d[1]);
+      const rowOutlet = normalizeOutlet_(d[3] || r[3]);
+
+      if (mapOutletWajib[rowOutlet] && tglRow.startsWith(bulanClean)) {
+        const rowSeg = parseSegFromRow(r);
+        const valSales = Number(r[4]) || 0;
+        const valCu = Number(r[5]) || 0;
+
+        if (!mapHarian[tglRow]) {
+          mapHarian[tglRow] = {
+            sales: 0, cu: 0, thawingCount: 0, outletsMasuk: {}, jmlMasuk: 0,
+            tabHp: String(d[7] || '-'), uangModal: String(d[8] || '-'), jamTransaksi: String(d[9] || '-'),
+            s1Count: 0, s2Count: 0, s2PendingCount: 0, s2SingleInfo: null,
+            uangPlus: 0, wasteNasi: 0, gas: 0, segments: emptySegMap(), details: []
+          };
+        }
+        const m = mapHarian[tglRow];
+        if (!m.outletsMasuk[rowOutlet]) {
+          m.outletsMasuk[rowOutlet] = true;
+          if (valSales > 0) m.jmlMasuk++;
+
+          const valThawing = (r[6] === true || String(d[6]).toUpperCase() === 'TRUE');
+          const valS1 = (r[10] === true || String(d[10]).toUpperCase() === 'TRUE');
+          const s2Info = parseStatusS2(r[11], d[11]);
+          const valPlus = Number(r[12]) || 0;
+          const valWaste = Number(r[13]) || 0;
+          const valGas = Number(r[14]) || 0;
+
+          m.sales += valSales;
+          m.cu += valCu;
+          if (valThawing) m.thawingCount++;
+          if (valS1) m.s1Count++;
+          if (s2Info.isDone) m.s2Count++;
+          if (s2Info.isPending) m.s2PendingCount++;
+          m.s2SingleInfo = s2Info;
+          m.uangPlus += valPlus;
+          m.wasteNasi += valWaste;
+          m.gas += valGas;
+          addSegToTarget(m.segments, rowSeg);
+
+          m.details.push({
+            outlet: rowOutlet,
+            sales: valSales,
+            cu: valCu,
+            thawing: valThawing,
+            s1: valS1,
+            s2Status: s2Info.status,
+            s2Done: s2Info.isDone,
+            s2Pending: s2Info.isPending,
+            uangPlus: valPlus,
+            wasteNasi: valWaste,
+            gas: valGas,
+            segments: rowSeg
+          });
+
+          const cocokTglAgg = (tglClean === 'ALL') ? true : (tglRow === tglClean);
+          if (cocokTglAgg && outletAggMap[rowOutlet]) {
+            const acc = outletAggMap[rowOutlet];
+            acc.sales += valSales;
+            acc.cu += valCu;
+            if (valSales > 0) acc.hariInput++;
+            addSegToTarget(acc.segments, rowSeg);
+          }
+
+          const hariKe = parseInt(tglRow.split('-')[2], 10);
+          const idMinggu = getPeriodeMinggu(hariKe);
+          const wm = rekapMingguMap[idMinggu];
+          if (wm) {
+            wm.sales += valSales;
+            wm.cu += valCu;
+            if (valThawing) wm.thawingCount++;
+            if (valS1) wm.s1Count++;
+            if (s2Info.isDone) wm.s2Count++;
+            if (s2Info.isPending) wm.s2PendingCount++;
+            wm.uangPlus += valPlus;
+            wm.wasteNasi += valWaste;
+            wm.gas += valGas;
+            if (valSales > 0) {
+              wm.totalLaporanMasuk++;
+              wm.hariAktifSet[tglRow] = true;
+            }
+            addSegToTarget(wm.segments, rowSeg);
+
+            if (!wm.perOutlet[rowOutlet]) {
+              wm.perOutlet[rowOutlet] = {
+                outlet: rowOutlet, sales: 0, cu: 0, hariInput: 0,
+                thawingCount: 0, s1Count: 0, s2Count: 0, s2PendingCount: 0,
+                uangPlus: 0, wasteNasi: 0, gas: 0, segments: emptySegMap()
+              };
+            }
+            const po = wm.perOutlet[rowOutlet];
+            po.sales += valSales;
+            po.cu += valCu;
+            if (valSales > 0) po.hariInput++;
+            if (valThawing) po.thawingCount++;
+            if (valS1) po.s1Count++;
+            if (s2Info.isDone) po.s2Count++;
+            if (s2Info.isPending) po.s2PendingCount++;
+            po.uangPlus += valPlus;
+            po.wasteNasi += valWaste;
+            po.gas += valGas;
+            addSegToTarget(po.segments, rowSeg);
+          }
+        }
+
+        if (tglClean !== 'ALL' && tglRow === tglClean) {
+          const s2Det = parseStatusS2(r[11], d[11]);
+          mapPerOutletPadaTanggal[rowOutlet] = {
+            outlet: rowOutlet,
+            sales: valSales,
+            cu: valCu,
+            thawing: (r[6] === true || String(d[6]).toUpperCase() === 'TRUE'),
+            tabHp: String(d[7] || '-'),
+            uangModal: String(d[8] || '-'),
+            jamTransaksi: String(d[9] || '-'),
+            s1: (r[10] === true || String(d[10]).toUpperCase() === 'TRUE'),
+            s2Status: s2Det.status,
+            s2Done: s2Det.isDone,
+            s2Pending: s2Det.isPending,
+            uangPlus: Number(r[12]) || 0,
+            wasteNasi: Number(r[13]) || 0,
+            gas: Number(r[14]) || 0,
+            segments: rowSeg
+          };
+        }
+      }
+    }
+  }
+
+  const listHarian = [];
+  const totalSegBulan = emptySegMap();
+  let mtdOmset = 0;
+  let mtdCu = 0;
+  let totalGas = 0;
+  let totalUangPlus = 0;
+  let totalWaste = 0;
+  let hariAktif = 0;
+
+  for (let d = 1; d <= jumlahHari; d++) {
+    const dd = String(d).padStart(2, '0');
+    const keyTgl = `${bulanClean}-${dd}`;
+    const displayTgl = `${bulan}/${d}/${tahun}`;
+    const isLewatAtauHariIni = keyTgl <= hariIniStr;
+    const item = mapHarian[keyTgl];
+
+    const belumLapor = isLewatAtauHariIni
+      ? daftarOutletWajib.filter(o => !item || !item.outletsMasuk[o] || item.sales === 0)
+      : [];
+
+    const masukHitunganSummary = (tglClean === 'ALL' || tglClean === keyTgl);
+
+    if (item && (item.jmlMasuk > 0 || Object.keys(item.segments).some(k => item.segments[k].sales > 0))) {
+      if (masukHitunganSummary) {
+        mtdOmset += item.sales;
+        mtdCu += item.cu;
+        totalGas += item.gas;
+        totalUangPlus += item.uangPlus;
+        totalWaste += item.wasteNasi;
+        if (item.sales > 0) hariAktif++;
+        addSegToTarget(totalSegBulan, item.segments);
+      }
+
+      const jmlMasuk = item.jmlMasuk;
+      const totalWajib = daftarOutletWajib.length;
+      const persenGas = item.sales > 0 ? (item.gas / item.sales) * 100 : 0;
+
+      let s2TextVal = '';
+      if (isGabungan) {
+        s2TextVal = `${item.s2Count}/${jmlMasuk} Lunas` + (item.s2PendingCount > 0 ? ` (${item.s2PendingCount} H+1)` : '');
+      } else {
+        s2TextVal = item.s2SingleInfo ? item.s2SingleInfo.status : 'Belum Disetor';
+      }
+
+      listHarian.push({
+        keyTgl: keyTgl,
+        tanggal: displayTgl,
+        outletSingle: isGabungan ? '' : outletClean,
+        adaData: jmlMasuk > 0,
+        isGabungan: isGabungan,
+        isLewatAtauHariIni: isLewatAtauHariIni,
+        jmlMasuk: jmlMasuk,
+        totalWajib: totalWajib,
+        belumLapor: belumLapor,
+        sales: item.sales,
+        cu: item.cu,
+        thawingText: isGabungan ? `${item.thawingCount}/${jmlMasuk}` : (item.thawingCount > 0 ? '☑️' : '☐'),
+        tabHp: isGabungan ? `${jmlMasuk}/${totalWajib} Outlet` : item.tabHp,
+        uangModal: isGabungan ? '-' : item.uangModal,
+        jamTransaksi: isGabungan ? '-' : item.jamTransaksi,
+        s1Text: isGabungan ? `${item.s1Count}/${jmlMasuk}` : (item.s1Count > 0 ? '☑️' : '☐'),
+        s2Text: s2TextVal,
+        s2Done: isGabungan ? (jmlMasuk > 0 && item.s2Count === jmlMasuk) : (item.s2SingleInfo ? item.s2SingleInfo.isDone : false),
+        s2Pending: isGabungan ? (item.s2PendingCount > 0) : (item.s2SingleInfo ? item.s2SingleInfo.isPending : false),
+        uangPlus: item.uangPlus,
+        wasteNasi: item.wasteNasi,
+        gas: item.gas,
+        persenGas: persenGas,
+        isOver: persenGas > BATAS_GAS_PERSEN,
+        segments: item.segments,
+        details: item.details || []
+      });
+    } else {
+      listHarian.push({
+        keyTgl: keyTgl,
+        tanggal: displayTgl,
+        outletSingle: isGabungan ? '' : outletClean,
+        adaData: false,
+        isGabungan: isGabungan,
+        isLewatAtauHariIni: isLewatAtauHariIni,
+        jmlMasuk: 0,
+        totalWajib: daftarOutletWajib.length,
+        belumLapor: belumLapor,
+        persenGas: 0,
+        isOver: false,
+        segments: emptySegMap(),
+        details: []
+      });
+    }
+  }
+
+  const listMingguan = defMinggu.map(w => {
+    const wm = rekapMingguMap[w.id];
+    const jmlHariAktifMinggu = Object.keys(wm.hariAktifSet).length;
+    const persenGas = wm.sales > 0 ? (wm.gas / wm.sales) * 100 : 0;
+    const basketSize = wm.cu > 0 ? (wm.sales / wm.cu) : 0;
+    const avgSales = jmlHariAktifMinggu > 0 ? (wm.sales / jmlHariAktifMinggu) : 0;
+    const achTarget = wm.targetPeriode > 0 ? (wm.sales / wm.targetPeriode) * 100 : 0;
+
+    const breakdownOutlet = daftarOutletWajib.map(namaOut => {
+      const po = wm.perOutlet[namaOut];
+      if (!po) {
+        return {
+          outlet: namaOut,
+          adaData: false,
+          hariInput: 0,
+          sales: 0,
+          cu: 0,
+          basketSize: 0,
+          thawingCount: 0,
+          s1Count: 0,
+          s2Count: 0,
+          s2PendingCount: 0,
+          uangPlus: 0,
+          wasteNasi: 0,
+          gas: 0,
+          persenGas: 0,
+          isOver: false,
+          segments: emptySegMap()
+        };
+      }
+      const pctOut = po.sales > 0 ? (po.gas / po.sales) * 100 : 0;
+      return {
+        outlet: namaOut,
+        adaData: po.hariInput > 0 || Object.keys(po.segments).some(k => po.segments[k].sales > 0),
+        hariInput: po.hariInput,
+        sales: po.sales,
+        cu: po.cu,
+        basketSize: po.cu > 0 ? (po.sales / po.cu) : 0,
+        thawingCount: po.thawingCount,
+        s1Count: po.s1Count,
+        s2Count: po.s2Count,
+        s2PendingCount: po.s2PendingCount,
+        uangPlus: po.uangPlus,
+        wasteNasi: po.wasteNasi,
+        gas: po.gas,
+        persenGas: pctOut,
+        isOver: pctOut > BATAS_GAS_PERSEN,
+        segments: po.segments
+      };
+    });
+
+    return {
+      id: wm.id,
+      nama: wm.nama,
+      jmlHariPeriode: wm.jmlHariPeriode,
+      jmlHariAktif: jmlHariAktifMinggu,
+      totalLaporanMasuk: wm.totalLaporanMasuk,
+      sales: wm.sales,
+      cu: wm.cu,
+      basketSize: basketSize,
+      avgSales: avgSales,
+      targetPeriode: wm.targetPeriode,
+      achTarget: achTarget,
+      thawingCount: wm.thawingCount,
+      s1Count: wm.s1Count,
+      s2Count: wm.s2Count,
+      s2PendingCount: wm.s2PendingCount,
+      uangPlus: wm.uangPlus,
+      wasteNasi: wm.wasteNasi,
+      gas: wm.gas,
+      persenGas: persenGas,
+      isOver: persenGas > BATAS_GAS_PERSEN,
+      segments: wm.segments,
+      breakdownOutlet: breakdownOutlet
+    };
+  });
+
+  const rincianPerOutlet = [];
+  daftarOutletWajib.forEach(namaOutlet => {
+    const det = (tglClean !== 'ALL') ? mapPerOutletPadaTanggal[namaOutlet] : null;
+    if (det && det.sales > 0) {
+      const pct = det.sales > 0 ? (det.gas / det.sales) * 100 : 0;
+      rincianPerOutlet.push({
+        keyTgl: tglClean,
+        outlet: namaOutlet,
+        adaData: true,
+        sales: det.sales,
+        cu: det.cu,
+        thawingText: det.thawing ? '☑️' : '☐',
+        tabHp: det.tabHp,
+        uangModal: det.uangModal,
+        jamTransaksi: det.jamTransaksi,
+        s1Text: det.s1 ? '☑️' : '☐',
+        s2Status: det.s2Status,
+        s2Done: det.s2Done,
+        s2Pending: det.s2Pending,
+        uangPlus: det.uangPlus,
+        wasteNasi: det.wasteNasi,
+        gas: det.gas,
+        persenGas: pct,
+        isOver: pct > BATAS_GAS_PERSEN,
+        segments: det.segments
+      });
+    } else if (tglClean !== 'ALL') {
+      rincianPerOutlet.push({
+        keyTgl: tglClean,
+        outlet: namaOutlet,
+        adaData: false,
+        persenGas: 0,
+        isOver: false,
+        segments: emptySegMap()
+      });
+    }
+  });
+
+  const segPerOutletBulanan = daftarOutletWajib.map(o => outletAggMap[o]);
+
+  const targetPembanding = (tglClean === 'ALL') ? targetBulanan : (targetBulanan / jumlahHari);
+  const avgSales = hariAktif > 0 ? mtdOmset / hariAktif : 0;
+  const estimasiSales = avgSales * jumlahHari;
+  const achOmset = targetPembanding > 0 ? (mtdOmset / targetPembanding) * 100 : 0;
+  const totalPersenGas = mtdOmset > 0 ? (totalGas / mtdOmset) * 100 : 0;
+  const basketSize = mtdCu > 0 ? mtdOmset / mtdCu : 0;
+
+  return {
+    isModeTanggal: (tglClean !== 'ALL'),
+    hariIniStr: hariIniStr,
+    channels: SEGMENT_CHANNELS,
+    summary: {
+      avgSales: avgSales,
+      estimasiSales: estimasiSales,
+      target: targetPembanding,
+      achOmset: achOmset,
+      mtdOmset: mtdOmset,
+      mtdCu: mtdCu,
+      basketSize: basketSize,
+      totalUangPlus: totalUangPlus,
+      totalWaste: totalWaste,
+      totalGas: totalGas,
+      totalPersenGas: totalPersenGas,
+      statusGas: totalPersenGas > BATAS_GAS_PERSEN ? 'OVER' : 'AMAN',
+      segments: totalSegBulan
+    },
+    harian: listHarian,
+    mingguan: listMingguan,
+    rincianOutlet: rincianPerOutlet,
+    segmentasiOutlet: segPerOutletBulanan
+  };
+}
